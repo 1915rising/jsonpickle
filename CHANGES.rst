@@ -150,6 +150,11 @@ v5.0.0
       as ``bytes``, losing its other keys. Both tags are now reserved, so such
       keys are escaped with ``keys=True`` and dropped with ``keys=False``, like
       the other wire tags. (#659) (+660)
+    * Fix bug where decoding an object with a custom handler left a proxy
+      object in place of a cyclical reference to that object, when the
+      reference sat inside an immutable container such as a tuple restored
+      by the handler. Remaining proxy references in the restored graph are
+      now replaced with the instance. (#248)
 
 v4.1.2
 ======

@@ -5,6 +5,7 @@
 # This software is licensed as described in the file COPYING, which
 # you should have received as part of this distribution.
 import dataclasses
+import types
 import warnings
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any, TypeAlias
@@ -350,6 +351,98 @@ class Unpickler:
         for obj, attr, proxy, method in self._proxies:
             method(obj, attr, proxy)
         self._proxies = []
+
+    def _replace_proxy_refs(self, root: Any, proxy: _Proxy, instance: Any) -> Any:
+        """Replace references to ``proxy`` in the graph under ``root``.
+
+        Containers and objects are updated in place where possible;
+        tuples and sets that contain the proxy are rebuilt, so the
+        caller must use the returned value. References to other proxies
+        are left for the registered proxy sweep.
+        """
+        memo: dict[int, Any] = {}
+
+        def visit(node: Any) -> Any:
+            if node is proxy:
+                return instance
+            if isinstance(
+                node,
+                (_Proxy, str, bytes, bool, int, float, complex, type, types.ModuleType),
+            ):
+                return node
+            node_id = id(node)
+            if node_id in memo:
+                return memo[node_id]
+            if isinstance(node, dict):
+                memo[node_id] = node
+                for k, v in list(node.items()):
+                    new_v = visit(v)
+                    if new_v is not v:
+                        node[k] = new_v
+                return node
+            if isinstance(node, list):
+                memo[node_id] = node
+                for i, v in enumerate(node):
+                    new_v = visit(v)
+                    if new_v is not v:
+                        node[i] = new_v
+                return node
+            if isinstance(node, tuple):
+                memo[node_id] = node
+                items = [visit(v) for v in node]
+                if any(new_v is not v for new_v, v in zip(items, node)):
+                    if type(node) is tuple:
+                        result = tuple(items)
+                    else:
+                        try:
+                            result = type(node)(*items)
+                        except TypeError:
+                            result = tuple(items)
+                    memo[node_id] = result
+                    return result
+                return node
+            if isinstance(node, (set, frozenset)):
+                memo[node_id] = node
+                items = [visit(v) for v in node]
+                if any(new_v is not v for new_v, v in zip(items, node)):
+                    result = type(node)(items)
+                    memo[node_id] = result
+                    return result
+                return node
+            memo[node_id] = node
+            try:
+                attrs = vars(node)
+            except TypeError:
+                attrs = None
+            if attrs is not None:
+                for k, v in list(attrs.items()):
+                    new_v = visit(v)
+                    if new_v is not v:
+                        try:
+                            setattr(node, k, new_v)
+                        except Exception:  # ruff: ignore[BLE001,S110]
+                            pass
+                return node
+            for klass in type(node).__mro__:
+                slots = klass.__dict__.get("__slots__", ())
+                if isinstance(slots, str):
+                    slots = (slots,)
+                for k in slots:
+                    if k in ("__dict__", "__weakref__"):
+                        continue
+                    try:
+                        v = getattr(node, k)
+                    except AttributeError:
+                        continue
+                    new_v = visit(v)
+                    if new_v is not v:
+                        try:
+                            setattr(node, k, new_v)
+                        except Exception:  # ruff: ignore[BLE001,S110]
+                            pass
+            return node
+
+        return visit(root)
 
     def _restore(
         self, obj: Any, _passthrough: Callable[[Any], Any] = _passthrough
@@ -834,6 +927,19 @@ class Unpickler:
             instance = self._call_handler_restore(handler_instance, obj)
             proxy.reset(instance)
             self._swapref(proxy, instance)
+            # The handler built the instance before the placeholder proxy
+            # could be swapped out, so a cyclical reference back to this
+            # object (restored while the handler ran) can still hold the
+            # proxy, e.g. inside a tuple stored on a child object. The
+            # registered proxy sweep cannot reach those, so replace any
+            # remaining references to this proxy in the restored graph.
+            replaced = self._replace_proxy_refs(instance, proxy, instance)
+            if replaced is not instance:
+                idx = self._obj_to_idx.pop(id(instance), None)
+                if idx is not None:
+                    self._objs[idx] = replaced
+                    self._obj_to_idx[id(replaced)] = idx
+                instance = replaced
             return instance
 
         if cls is None:

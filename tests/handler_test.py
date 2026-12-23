@@ -73,6 +73,21 @@ class ContextAwareHandler(jsonpickle.handlers.BaseHandler):
         return ContextObject(f"{data['name']}-{handler_context['suffix']}")
 
 
+class LinkedNode:
+    def __init__(self, *links):
+        self.links = links
+
+
+class LinkedNodeHandler(jsonpickle.handlers.BaseHandler):
+    def flatten(self, obj, data):
+        data["links"] = self.context.flatten(obj.links, reset=False)
+        return data
+
+    def restore(self, data):
+        links = self.context.restore(data["links"], reset=False)
+        return LinkedNode(*links)
+
+
 class HandlerTestCase:
     def setup_method(self):
         jsonpickle.handlers.register(CustomObject, NullHandler)
@@ -161,6 +176,20 @@ class HandlerTestCase:
 
         assert decoded_a.name == "hello-a-x"
         assert decoded_b.name == "hello-b-y"
+
+    def test_custom_handler_cyclical_reference(self):
+        """A cyclical reference restored through a custom handler must
+        point at the restored instance, not at a leftover proxy (#248)."""
+        jsonpickle.handlers.register(LinkedNode, LinkedNodeHandler)
+        try:
+            child = LinkedNode(None)
+            instance = LinkedNode(child, child)
+            child.links = (instance,)
+            decoded = jsonpickle.decode(jsonpickle.encode(instance))
+        finally:
+            jsonpickle.handlers.unregister(LinkedNode)
+        assert decoded.links[0] is decoded.links[1]
+        assert decoded.links[0].links[0] is decoded
 
     def test_custom_handler_without_context(self):
         obj = CustomObject("alpha")
